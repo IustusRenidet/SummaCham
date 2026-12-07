@@ -65,10 +65,13 @@ function setupEnvironment() {
   // NODE_ENV tiene prioridad sobre isPackaged
   const isDevelopment = process.env.NODE_ENV === 'development' || (!process.env.NODE_ENV && !isPackaged);
 
-  // Determinar ruta base
-  const appPath = isPackaged 
-    ? path.dirname(process.execPath)
-    : __dirname;
+  // Determinar ruta base. PANELAMCHAM_APP_DIR lo fija el arranque por tarea
+  // programada (src/servicio/arrancar-servidor.js), donde no hay Electron.
+  const appPath = process.env.PANELAMCHAM_APP_DIR
+    ? process.env.PANELAMCHAM_APP_DIR
+    : isPackaged
+      ? path.dirname(process.execPath)
+      : __dirname;
 
   // Determinar archivo .env a usar
   const envMode = isDevelopment ? 'development' : 'production';

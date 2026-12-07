@@ -80,6 +80,7 @@ const iniciarServidor = (puerto = Number(process.env.PORT || 3005)) => {
       enabled: process.env.BACKUP_ENABLED !== "false",
       intervalMinutes: parseInt(process.env.BACKUP_INTERVAL_MINUTES) || 60,
       maxBackups: parseInt(process.env.BACKUP_MAX_BACKUPS) || 24,
+      dailyBackups: parseInt(process.env.BACKUP_DAILY_BACKUPS) || 30,
       backupPath: process.env.BACKUP_PATH || undefined,
     });
     backupService.start();
@@ -369,7 +370,12 @@ const iniciarServidor = (puerto = Number(process.env.PORT || 3005)) => {
         `  → Cierre otras instancias de la aplicación o procesos usando el puerto ${puerto}`,
       );
     }
-    throw error;
+    // Antes se relanzaba el error, pero el manejador global de uncaughtException
+    // lo silenciaba y el proceso quedaba vivo sin servir nada. Dentro de Electron,
+    // main.js avisa y cierra; ejecutado directamente con node, salimos aquí.
+    if (require.main === module && !instanciaServidor.listening) {
+      process.exit(1);
+    }
   });
 
   return instanciaServidor;

@@ -9,8 +9,13 @@ const {
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
+const http = require("http");
 const { autoUpdater } = require("electron-updater");
 const AutoLaunch = require("auto-launch");
+const {
+  verificarPropietarioInstalacion,
+} = require("./src/utils/propietarioInstalacion");
 
 // Configurar autoUpdater
 autoUpdater.autoDownload = false; // No descargar automáticamente, preguntar primero
@@ -67,12 +72,75 @@ if (!gotTheLock) {
     return path.join(app.getAppPath(), ...segments);
   };
 
-  // Configuración de Auto-Inicio
-  const configureAutoLaunch = () => {
-    const autoLauncher = new AutoLaunch({
+  const crearAutoLauncher = () =>
+    new AutoLaunch({
       name: "PanelAMCHAM",
       path: app.getPath("exe"),
     });
+
+  // Otra cuenta de Windows abrió el panel: avisar, quitar el auto-inicio que una
+  // versión anterior pudo registrar en esa cuenta (si no, se volvería a abrir en
+  // cada inicio de sesión) y cerrar sin levantar el servidor.
+  const cerrarPorUsuarioNoPropietario = async ({ propietario, actual }) => {
+    console.warn(
+      `⛔ Panel instalado en la cuenta "${propietario}" y abierto por "${actual}". Cerrando.`
+    );
+    try {
+      await crearAutoLauncher().disable();
+    } catch (err) {
+      console.warn("No se pudo quitar el auto-inicio de esta cuenta:", err?.message);
+    }
+    dialog.showMessageBoxSync({
+      type: "warning",
+      title: "Panel AMCHAM",
+      message: "Esta cuenta de Windows no puede abrir el Panel AMCHAM",
+      detail:
+        `El panel está instalado en la cuenta "${propietario}" y solo puede abrirse desde ahí.\n` +
+        `Cuenta actual: "${actual}".\n\n` +
+        "Si se abriera desde otra cuenta, la página web mostraría otra base de datos. " +
+        "Esta copia se cerrará y no volverá a abrirse sola en esta cuenta.",
+      buttons: ["Entendido"],
+    });
+    isQuitting = true;
+    app.exit(0);
+  };
+
+  // ¿Ya hay un panel sirviendo en el puerto? Pasa cuando la tarea programada
+  // "PanelAMCHAM Servidor" lo arrancó. Entonces esta app solo muestra la ventana.
+  const panelYaResponde = (puerto) =>
+    new Promise((resolve) => {
+      const req = http.get(
+        { host: "127.0.0.1", port: puerto, path: "/api/salud", timeout: 2000 },
+        (res) => {
+          let cuerpo = "";
+          res.on("data", (c) => (cuerpo += c));
+          res.on("end", () =>
+            resolve(res.statusCode === 200 && cuerpo.includes('"ok"'))
+          );
+        }
+      );
+      req.on("timeout", () => req.destroy());
+      req.on("error", () => resolve(false));
+    });
+
+  // Mientras se instala una actualización, la tarea programada no debe
+  // arrancar el servidor (bloquearía PanelAMCHAM.exe). Ver arrancar-servidor.js.
+  let actualizacionDescargada = false;
+  const rutaCandadoActualizacion = () =>
+    path.join(app.getPath("userData"), "actualizando.lock");
+
+  app.on("before-quit", () => {
+    if (!actualizacionDescargada || !app.isPackaged) return;
+    try {
+      fs.writeFileSync(rutaCandadoActualizacion(), new Date().toISOString());
+    } catch (err) {
+      console.warn("No se pudo escribir el candado de actualización:", err.message);
+    }
+  });
+
+  // Configuración de Auto-Inicio
+  const configureAutoLaunch = () => {
+    const autoLauncher = crearAutoLauncher();
 
     autoLauncher
       .isEnabled()
@@ -160,6 +228,7 @@ if (!gotTheLock) {
     // Evento: Actualización descargada
     autoUpdater.on("update-downloaded", (info) => {
       console.log("✓ Actualización descargada:", info.version);
+      actualizacionDescargada = true;
 
       // Restaurar título
       if (mainWindow) {
@@ -352,7 +421,18 @@ if (!gotTheLock) {
     );
   };
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    if (app.isPackaged && process.platform === "win32") {
+      const propietario = verificarPropietarioInstalacion({
+        exePath: app.getPath("exe"),
+        homeDir: os.homedir(),
+      });
+      if (!propietario.permitido) {
+        await cerrarPorUsuarioNoPropietario(propietario);
+        return;
+      }
+    }
+
     const userDataPath = app.getPath("userData");
     const appDataPath = app.getPath("appData");
     if (!process.env.PANELAMCHAM_DATA_DIR) {
@@ -362,6 +442,18 @@ if (!gotTheLock) {
         ? path.join(userDataPath, "datos")
         : path.join(appDataPath, "panel-amcham", "datos");
       process.env.PANELAMCHAM_DATA_DIR = dataDir;
+    }
+
+    // Cuando Windows arranca el panel al iniciar sesión, el directorio de
+    // trabajo es C:\Windows\System32 y todo lo que usa process.cwd() falla
+    // (p. ej. "Exportar JSON" de layouts daba EPERM). Trabajar desde la carpeta
+    // del usuario hace que process.cwd()/datos sea la misma carpeta de datos.
+    if (app.isPackaged) {
+      try {
+        process.chdir(userDataPath);
+      } catch (err) {
+        console.warn("No se pudo cambiar el directorio de trabajo:", err.message);
+      }
     }
 
     // Configurar AppUserModelId ANTES de crear ventanas/tray
@@ -384,6 +476,27 @@ if (!gotTheLock) {
     const { setupEnvironment } = require("./src/config/env-config");
     const envConfig = setupEnvironment();
 
+    if (app.isPackaged) {
+      try {
+        fs.rmSync(rutaCandadoActualizacion(), { force: true });
+      } catch (_) {
+        // Si no se puede borrar, caduca solo a los 5 minutos.
+      }
+    }
+
+    if (await panelYaResponde(envConfig.server.port)) {
+      console.log(
+        `✓ El panel ya está en línea en el puerto ${envConfig.server.port} (tarea programada); solo se abre la ventana.`
+      );
+      createTray();
+      createWindow();
+      if (process.platform === "win32" || process.platform === "linux") {
+        configureAutoLaunch();
+      }
+      setupAutoUpdater();
+      return;
+    }
+
     // Iniciar servidor Node.js como servicio
     let servidor = null;
     try {
@@ -402,6 +515,27 @@ if (!gotTheLock) {
       if (!servidor) {
         throw new Error("El servidor no se pudo iniciar");
       }
+
+      // listen() reporta sus errores de forma asíncrona. Antes, si el puerto
+      // estaba ocupado, la app se quedaba junto al reloj sin servir la página.
+      servidor.on("error", (error) => {
+        if (servidor.listening) return;
+        const puertoOcupado = error?.code === "EADDRINUSE";
+        dialog.showMessageBoxSync({
+          type: "error",
+          title: "Panel AMCHAM",
+          message: puertoOcupado
+            ? "El Panel AMCHAM ya está abierto en este servidor"
+            : "No se pudo iniciar el servidor del Panel AMCHAM",
+          detail: puertoOcupado
+            ? `El puerto ${envConfig.server.port} ya lo usa otro programa, casi siempre el panel ` +
+              "abierto en otra sesión de Windows. Esta copia se cerrará."
+            : `${error?.message || error}\n\nEsta copia se cerrará.`,
+          buttons: ["Cerrar"],
+        });
+        isQuitting = true;
+        app.exit(1);
+      });
 
       console.log("✓ Servidor backend iniciado en puerto 3005");
       console.log("✓ Esperando conexión del servidor...");

@@ -7,6 +7,11 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 
+// Las copias diarias viven junto a las horarias (así se listan, descargan y
+// restauran igual), pero con su propio prefijo para que la limpieza de las
+// horarias no las borre.
+const PREFIJO_DIARIO = "panel_diario_";
+
 class BackupService {
   constructor() {
     this.isRunning = false;
@@ -15,6 +20,7 @@ class BackupService {
       enabled: true,
       intervalMinutes: 60, // Backup cada hora por defecto
       maxBackups: 24, // Mantener últimos 24 backups (1 día si es cada hora)
+      dailyBackups: 30, // Además, una copia por día durante 30 días
       backupPath: null, // Se define en initialize()
       compression: false, // Futuro: comprimir backups
     };
@@ -145,6 +151,8 @@ class BackupService {
         checksum,
       };
 
+      this._guardarCopiaDiaria(backupFilePath);
+
       // Limpiar backups antiguos
       await this._cleanOldBackups();
 
@@ -230,20 +238,51 @@ class BackupService {
   async _cleanOldBackups() {
     try {
       const backups = await this.listBackups();
+      const esDiario = (b) => b.fileName.startsWith(PREFIJO_DIARIO);
 
-      if (backups.length <= this.config.maxBackups) {
-        return;
-      }
+      // listBackups ya viene del más reciente al más antiguo.
+      const horariosSobrantes = backups
+        .filter((b) => !esDiario(b))
+        .slice(this.config.maxBackups);
+      // Las diarias se ordenan por la fecha de su nombre, no por la del archivo.
+      const diariosSobrantes = backups
+        .filter(esDiario)
+        .sort((a, b) => b.fileName.localeCompare(a.fileName))
+        .slice(Math.max(0, Number(this.config.dailyBackups) || 0));
 
-      // Eliminar los más antiguos
-      const toDelete = backups.slice(this.config.maxBackups);
-
-      for (const backup of toDelete) {
+      for (const backup of [...horariosSobrantes, ...diariosSobrantes]) {
         fs.unlinkSync(backup.path);
         console.log(`✓ Backup antiguo eliminado: ${backup.fileName}`);
       }
     } catch (error) {
       console.error("❌ Error limpiando backups antiguos:", error);
+    }
+  }
+
+  /**
+   * Nombre de la copia diaria según la fecha local del servidor.
+   * @private
+   */
+  _nombreCopiaDiaria(fecha = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const dia = `${fecha.getFullYear()}-${pad(fecha.getMonth() + 1)}-${pad(fecha.getDate())}`;
+    return `${PREFIJO_DIARIO}${dia}.sqlite`;
+  }
+
+  /**
+   * Si hoy aún no hay copia diaria, guarda como tal el backup horario recién
+   * creado (ya es una copia consistente de la base).
+   * @private
+   */
+  _guardarCopiaDiaria(backupFilePath, fecha = new Date()) {
+    if (!(Number(this.config.dailyBackups) > 0)) return;
+    try {
+      const destino = path.join(this.config.backupPath, this._nombreCopiaDiaria(fecha));
+      if (fs.existsSync(destino)) return;
+      fs.copyFileSync(backupFilePath, destino);
+      console.log(`✓ Copia diaria guardada: ${path.basename(destino)}`);
+    } catch (error) {
+      console.error("❌ Error guardando la copia diaria:", error);
     }
   }
 

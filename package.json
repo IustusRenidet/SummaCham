@@ -140,6 +140,13 @@
         ]
       },
       {
+        "from": "scripts/servidor",
+        "to": "servidor",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
         "from": "IMPLEMENTACIONES",
         "to": "IMPLEMENTACIONES",
         "filter": [
